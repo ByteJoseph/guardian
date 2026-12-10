@@ -1,0 +1,98 @@
+name: Reject AI PRs
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  reject-ai-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Check and Reject AI-assisted PRs
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const username = pr.user.login;
+
+            // Patterns matching AI tools in usernames, Git authors/committers, emails, or commit messages/trailers
+            const aiPatterns = [
+              /copilot/i,
+              /claude/i,
+              /anthropic/i,
+              /codex/i,
+              /openai/i,
+              /chatgpt/i,
+              /cursor/i,
+              /devin/i,
+              /sweep/i,
+              /aider/i,
+              /gemini-code-assist/i,
+              /\[bot\]/i
+            ];
+
+            const matchesAi = (value) => Boolean(value) && aiPatterns.some((rx) => rx.test(value));
+
+            let isAi = matchesAi(username);
+            const detections = [];
+
+            if (isAi) {
+              detections.push(`PR author (@${username})`);
+            }
+
+            // Fetch all commits in the PR
+            const { data: commits } = await github.rest.pulls.listCommits({
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100
+            });
+
+            for (const c of commits) {
+              const fields = [
+                c.author?.login,
+                c.committer?.login,
+                c.commit?.author?.name,
+                c.commit?.author?.email,
+                c.commit?.committer?.name,
+                c.commit?.committer?.email,
+                c.commit?.message
+              ];
+
+              if (fields.some(matchesAi)) {
+                isAi = true;
+                detections.push(`Commit \`${c.sha.slice(0, 7)}\``);
+              }
+            }
+
+            if (!isAi) {
+              console.log('No AI-generated or AI-committed signatures found.');
+              return;
+            }
+
+            console.log('AI contribution detected:', detections.join(', '));
+
+            const rejectBody = `### 🚫 Pull Request Rejected\n\nHi @${username}, this repository does not accept pull requests created, committed, or co-authored by AI coding assistants (such as Copilot, Claude, Codex, or similar tools).\n\nPlease make your changes manually and submit a new pull request.`;
+
+            // Post rejection comment
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: pr.number,
+              body: rejectBody
+            });
+
+            // Close the pull request
+            await github.rest.pulls.update({
+              owner,
+              repo,
+              pull_number: pr.number,
+              state: 'closed'
+            });
+
+            core.setFailed(`Rejected PR #${pr.number} due to AI-assisted commits (${detections.join(', ')}).`);
